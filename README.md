@@ -19,6 +19,7 @@ There is no machine learning framework dependency — the core idea is **interpr
 - [Installation](#installation)
 - [Quick Start](#quick-start)
 - [Running Individual Modules](#running-individual-modules)
+- [Champion Caching](#champion-caching)
 - [Backend Integration](#backend-integration)
 - [Understanding Results](#understanding-results)
 - [Design Notes](#design-notes)
@@ -47,17 +48,21 @@ The output is a list of human-readable predictions with probability, expected mo
 
 ## How It Works
 
-The system operates in five stages. When you run `engine.py`, all stages execute **in memory** — no intermediate JSON files are written unless you run a module directly for debugging.
+The system operates in five stages. When you run `engine.py`, price data and the feature matrix are always rebuilt; champion signals are loaded from cache when available (see [Champion Caching](#champion-caching)).
 
 ```mermaid
 flowchart TD
     A[Yahoo Finance API] -->|daily close prices| B[data_fetcher]
     B -->|list of Date/Close rows| C[matrix_creator]
-    C -->|feature matrix| D[gini_engine]
+    C -->|feature matrix| H{cache hit?}
+    H -->|yes| F[predictor]
+    H -->|no| D[gini_engine]
     D -->|thousands of rules per horizon| E[best_signal_finder]
-    E -->|8 champion signals| F[predictor]
+    E -->|8 champion signals| G[cache_manager]
+    G -->|save to cache/| F
+    E --> F
     C -->|market row for target date| F
-    F -->|List of Prediction| G[Results]
+    F -->|List of Prediction| I[Results]
 ```
 
 ### Stage 1 — Data Fetching
@@ -68,18 +73,18 @@ Downloads historical daily closing prices from Yahoo Finance via the `yfinance` 
 
 Transforms raw prices into 11 technical indicator features and 8 target columns (4 binary direction targets + 4 percentage change targets). Rows with insufficient history for indicators are dropped; recent rows where future targets are unknown are kept so live prediction on the latest data is possible.
 
-### Stage 3 — Rule Discovery (Gini Engine)
+### Stage 3 — Rule Discovery (Gini Engine) *(cache miss only)*
 
-Uses the first 80% of the matrix chronologically as training data. For each of four prediction horizons, it:
+Uses the first 80% of the matrix chronologically as training data. Skipped entirely when valid champion cache exists for the ticker. For each of four prediction horizons, it:
 
 - Finds optimal single-feature thresholds (bullish and bearish).
 - Generates all multi-feature combinations (2 features, 3 features, … up to all 11).
 - Evaluates every threshold combination and keeps the one with the highest win rate (minimum 10 historical matches required).
 - Produces thousands of candidate rules per horizon.
 
-### Stage 4 — Champion Selection
+### Stage 4 — Champion Selection *(cache miss only)*
 
-From the discovered rules, filters by minimum win rate, support count, and profit thresholds (different per horizon). Ranks survivors and picks one **champion** bullish and one **champion** bearish signal per horizon — 8 champions total.
+From the discovered rules, filters by minimum win rate, support count, and profit thresholds (different per horizon). Ranks survivors and picks one **champion** bullish and one **champion** bearish signal per horizon — 8 champions total. Results are saved to `cache/{ticker}_champions.json` for 30 days.
 
 ### Stage 5 — Live Prediction
 
@@ -93,9 +98,10 @@ Looks up the market data row for your target date. For each champion, checks whe
 |------|--------|-------|--------|
 | 1 | `data_fetcher.py` | ticker, date range | list of `{Date, Close}` |
 | 2 | `matrix_creator.py` | raw price data | feature matrix (list of dicts) |
-| 3 | `gini_engine.py` | feature matrix | dict of rules per horizon |
-| 4 | `best_signal_finder.py` | rule lists | 8 champion `Value` objects |
-| 5 | `predictor.py` | matrix + champions + date | `List[Prediction]` |
+| 3 | `cache_manager.py` | ticker | cached champions or cache miss |
+| 4 | `gini_engine.py` | feature matrix | dict of rules per horizon *(miss only)* |
+| 5 | `best_signal_finder.py` | rule lists | 8 champion `Value` objects *(miss only)* |
+| 6 | `predictor.py` | matrix + champions + date | `List[Prediction]` |
 | **All** | `engine.py` | ticker + date | `List[Prediction]` |
 
 ---
@@ -104,7 +110,8 @@ Looks up the market data row for your target date. For each champion, checks whe
 
 ```
 pure-python-quant/
-├── engine.py              # Main entry point — runs full pipeline in memory
+├── engine.py              # Main entry point — orchestrates pipeline + cache
+├── cache_manager.py       # Champion signal cache (30-day expiry)
 ├── data_fetcher.py        # Downloads price data from Yahoo Finance
 ├── matrix_creator.py      # Feature engineering and target variables
 ├── gini_engine.py         # Exhaustive rule discovery
@@ -112,11 +119,12 @@ pure-python-quant/
 ├── predictor.py           # Evaluates champions against a specific date
 ├── classes.py             # Core data models (Rule, Value, Prediction)
 ├── test_creator.py        # Train/test split utility (80/20 chronological)
+├── cache/                 # Champion cache files (gitignored, created at runtime)
 ├── README.md
 └── LICENSE
 ```
 
-When modules are run standalone for debugging, they may write files under `{ticker}_ticker/` (e.g. `aapl_ticker/data.json`). These folders are gitignored. The main `engine.py` path never writes to disk.
+When modules are run standalone for debugging, they may write files under `{ticker}_ticker/` (e.g. `aapl_ticker/data.json`). These folders are gitignored. The main `engine.py` path writes only to `cache/` on a cache miss — never to `{ticker}_ticker/`.
 
 ---
 
@@ -140,7 +148,12 @@ python engine.py aapl                  # uses today's date
 python engine.py aapl 2026-06-03        # explicit date
 ```
 
-Fetches data from 2020-01-01 through the day after the target date. Runs the entire pipeline in memory and prints results. Does not write JSON files.
+Fetches data from 2020-01-01 through the day after the target date. Always rebuilds the feature matrix from fresh price data. On a **cache miss**, runs rule discovery and saves champions to `cache/`. On a **cache hit**, skips discovery and proceeds directly to prediction.
+
+| Scenario | Typical runtime |
+|----------|-----------------|
+| Cache hit (champions < 30 days old) | A few seconds (fetch + matrix + predict) |
+| Cache miss (first run or expired cache) | ~25–30 seconds (includes full Gini Engine) |
 
 ---
 
@@ -207,6 +220,21 @@ Applies in order: price direction → SMA ratios & crossovers → MACD → RSI �
 
 ---
 
+### `cache_manager.py` — Champion Cache
+
+| Function | Description |
+|----------|-------------|
+| `get_champions(ticker)` | Load cached champions; returns `None` on miss or expiry |
+| `_load_cached_champions(ticker)` | Internal: read and validate cache file |
+| `_save_champions_to_cache(ticker, champions)` | Internal: persist champions after discovery |
+| `_get_cache_file_path(ticker)` | Internal: resolve `cache/{ticker}_champions.json` |
+
+Champion signals are cached per ticker for **30 days** (`CACHE_EXPIRY_DAYS`). Cache files store serialized `Value` objects plus a `last_updated` ISO timestamp. The `cache/` directory is gitignored and created automatically on first use.
+
+To force rediscovery for a ticker, delete its cache file (e.g. `cache/aapl_champions.json`).
+
+---
+
 ### `classes.py` — Data Models
 
 Defines the shared types used across the pipeline. See [Data Models](#data-models) below.
@@ -260,7 +288,7 @@ A live signal triggered on a specific date.
 | `ticker` | Stock symbol |
 | `date` | Evaluation date |
 | `signal_type` | `"HIGH"` or `"LOW"` |
-| `probability` | Capped at 80% (`min(win_rate, 0.8)`) |
+| `probability` | Scaled as `win_rate * 0.8` (conservative estimate from historical win rate) |
 | `expected_change_pct` | Expected percentage move |
 | `expected_days` | Time horizon |
 | `rules_matched` | Human-readable list of satisfied conditions |
@@ -339,7 +367,7 @@ Run the full pipeline for Apple on a specific date:
 python engine.py aapl 2026-06-03
 ```
 
-Example output:
+Example output (first run — cache miss):
 
 ```
 Running pipeline for AAPL...
@@ -348,12 +376,15 @@ Running pipeline for AAPL...
 [Target] Testing...
 [Target] 2640 rules discovered.
 ...
+Champions for AAPL saved to cache.
 ----------------------------------------------------------------------
 Found 1 active trading signals for 2026-06-03:
 [2026-06-03] AAPL | 180-Day Outlook | Signal: Bearish (-) | Prob: 80.0% | Expected Move: -10.19%
    Conditions met: Rule(Feature: Direction, Threshold: -1), Rule(Feature: SMA_20_Ratio, Threshold: 0.013), ...
 ----------------------------------------------------------------------
 ```
+
+Subsequent runs within 30 days print `Cache hit for AAPL. Skipping rule discovery.` and complete much faster.
 
 Run for today (must be a trading day with available data):
 
@@ -365,7 +396,7 @@ python engine.py msft
 
 ## Running Individual Modules
 
-Each module can be run independently for debugging. **Only these standalone runs write JSON files to disk.**
+Each module can be run independently for debugging. **Standalone module runs** write debug JSON under `{ticker}_ticker/`. The `engine.py` path writes only to `cache/` on a cache miss.
 
 | Command | What it does | Output files |
 |---------|--------------|--------------|
@@ -390,6 +421,26 @@ Or skip straight to the unified path:
 ```bash
 python engine.py aapl 2026-06-03
 ```
+
+---
+
+## Champion Caching
+
+Rule discovery is the slowest stage (~25–30 seconds). To avoid repeating it on every call, `engine.py` caches the eight champion signals per ticker.
+
+| Setting | Value |
+|---------|-------|
+| Cache directory | `cache/` |
+| File format | `{ticker}_champions.json` (e.g. `cache/aapl_champions.json`) |
+| Expiry | 30 days from `last_updated` |
+| What is cached | Eight champion `Value` objects from `finder()` |
+| What is always fresh | Price data fetch + feature matrix (for current indicator values) |
+
+**Cache hit flow:** `get_champions()` → load from disk → skip Gini Engine → predict.
+
+**Cache miss flow:** `get_champions()` returns `None` → `gini_engine()` → `finder()` → `_save_champions_to_cache()` → predict.
+
+**Force refresh:** Delete the ticker's cache file or wait for expiry. Champions are derived from historical data through the target date's fetch window, so stale cache mainly affects which rules were selected — not today's indicator values (those always come from the freshly built matrix).
 
 ---
 
@@ -418,8 +469,8 @@ def get_signals(ticker: str, date: str | None = None):
 
 **Notes for server deployment:**
 
-- Each call re-fetches data and re-runs rule discovery (~25–30 seconds for a typical ticker). Consider caching if latency matters.
-- No files are written during `engine()` calls — safe for containerized or read-only filesystem environments.
+- Each call re-fetches price data and rebuilds the feature matrix. Rule discovery runs only on cache miss (~25–30 seconds); cache hits complete in a few seconds.
+- Champion cache files are written to `cache/` on miss. Debug JSON under `{ticker}_ticker/` is only created by standalone module runs.
 - Network access to Yahoo Finance is required at runtime.
 - `engine()` raises `ValueError` if no market data is returned for the ticker.
 
@@ -439,9 +490,9 @@ This is normal and means none of the 8 champion rules matched on that date. Poss
 
 You may receive more than one prediction if champions from different horizons (e.g. 3-day and 180-day) all fire on the same day. Each has its own horizon and expected move.
 
-### Probability cap
+### Probability scaling
 
-Displayed probability is capped at 80% even if historical win rate was 99%+. This avoids over-confidence from small-sample or overfit rules.
+Displayed probability is `win_rate * 0.8`, scaling down the historical win rate to avoid over-confidence from small-sample or overfit rules.
 
 ### Signal direction
 
@@ -454,9 +505,13 @@ Displayed probability is capped at 80% even if historical win rate was 99%+. Thi
 
 ## Design Notes
 
+### Champion caching
+
+Champion signals change slowly relative to daily indicator values. Caching discovery results for 30 days per ticker avoids redundant Gini Engine runs while still rebuilding the feature matrix on every call so predictions use up-to-date RSI, MACD, and SMA values.
+
 ### In-memory pipeline
 
-`engine.py` passes data between stages as Python objects (lists and dicts). JSON files exist only when you run individual modules directly — useful for inspecting intermediate results without re-running the full pipeline.
+`engine.py` passes data between stages as Python objects (lists and dicts). Debug JSON under `{ticker}_ticker/` exists only when you run individual modules directly. Champion cache files under `cache/` are written by `engine.py` on cache miss.
 
 ### Chronological train split
 
@@ -464,7 +519,7 @@ The Gini Engine trains on the earliest 80% of rows and never shuffles. This resp
 
 ### Exhaustive search
 
-Rule discovery tests all feature combinations and threshold pairings. This is interpretable but computationally expensive — expect ~25–30 seconds per `engine()` call.
+Rule discovery tests all feature combinations and threshold pairings. This is interpretable but computationally expensive — expect ~25–30 seconds on a cache miss. Subsequent calls within 30 days skip discovery.
 
 ### AND logic for rules
 
@@ -490,7 +545,8 @@ Every condition in a `Value` must be true simultaneously for the signal to fire.
 | `ValueError: No market data returned` | Invalid ticker or network issue | Check ticker symbol and internet connection |
 | `No market data found for AAPL on YYYY-MM-DD` | Weekend, holiday, or future date | Use a valid past trading day |
 | `No champion trading signals were triggered` | No champion rules matched | Normal — not every day produces a signal |
-| Slow execution (~30s) | Full rule discovery runs every call | Expected; consider caching for production |
+| Slow execution (~30s) | Cache miss — full rule discovery running | Expected on first run; delete `cache/` entry to force refresh |
+| `Cache hit for TICKER. Skipping rule discovery.` | Valid cache found | Normal — fast path engaged |
 | `ModuleNotFoundError: yfinance` | Missing dependency | Run `pip install yfinance` |
 | Empty matrix / very few rows | Not enough historical data | Ensure start date is early enough (default: 2020-01-01) |
 

@@ -1,12 +1,15 @@
 """
 Unified orchestrator for the Pure Python Quant pipeline.
 
-Runs the full in-memory workflow: fetch market data, build feature matrix,
-discover trading rules via the Gini Engine, select champion signals, and
-generate predictions for a given date.
+Runs the workflow: fetch market data, build a fresh feature matrix, load or
+discover champion signals, and generate predictions for a given date.
 
-JSON files are never written by this module. Use individual module __main__
-blocks for standalone debugging with disk persistence.
+Champion signals are cached per ticker for 30 days (see cache_manager.py) so
+rule discovery is skipped on cache hits. Price data and the feature matrix are
+always rebuilt so indicator values reflect the latest market data.
+
+Debug JSON under {ticker}_ticker/ is written only by individual module __main__
+blocks, not by engine(). Champion cache files are written to cache/ on miss.
 """
 
 import sys
@@ -19,20 +22,24 @@ from gini_engine import gini_engine
 from best_signal_finder import gini_output_to_values, finder
 from predictor import generate_predictions
 from classes import Prediction
+from cache_manager import get_champions, _save_champions_to_cache
 
 DEFAULT_START_DATE = "2020-01-01"
 
 
 def engine(ticker: str, target_date: Optional[str] = None) -> List[Prediction]:
     """
-    Run the full quant pipeline in memory and return predictions for a date.
+    Run the quant pipeline and return predictions for a date.
 
     Pipeline steps:
-        1. Fetch historical price data from Yahoo Finance
-        2. Build feature matrix with technical indicators and targets
-        3. Discover trading rules via exhaustive Gini Engine analysis
-        4. Select champion bullish/bearish signals per horizon
-        5. Evaluate champion rules against the target date's market data
+        1. Fetch historical price data from Yahoo Finance (2020-01-01 → target date)
+        2. Build a fresh feature matrix with technical indicators and targets
+        3. Load cached champion signals via get_champions(), or on cache miss:
+           run gini_engine + finder and save results to cache/
+        4. Evaluate champion rules against the target date's market data
+
+    On a cache hit, steps 3 discovery is skipped (~25–30 s saved). The matrix is
+    always rebuilt so live indicator values are current for the target date.
 
     Parameters:
         ticker: Stock symbol (e.g., "aapl").
@@ -57,13 +64,16 @@ def engine(ticker: str, target_date: Optional[str] = None) -> List[Prediction]:
 
     matrix = build_feature_matrix(raw_data)
 
-    gini_results = gini_engine(matrix)
-    champions = finder(
-        gini_output_to_values(gini_results["Target"]),
-        gini_output_to_values(gini_results["Target_90"]),
-        gini_output_to_values(gini_results["Target_180"]),
-        gini_output_to_values(gini_results["Target_365"]),
-    )
+    champions = get_champions(ticker)
+    if not champions:
+        gini_results = gini_engine(matrix)
+        champions = finder(
+            gini_output_to_values(gini_results["Target"]),
+            gini_output_to_values(gini_results["Target_90"]),
+            gini_output_to_values(gini_results["Target_180"]),
+            gini_output_to_values(gini_results["Target_365"]),
+        )
+        _save_champions_to_cache(ticker, champions)
 
     return generate_predictions(ticker, target_date, matrix, champions)
 

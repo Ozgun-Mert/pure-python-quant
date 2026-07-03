@@ -3,3 +3,4 @@ __pycache__/
 *.json
 *.txt
 *_ticker
+cache/
