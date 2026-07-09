@@ -128,8 +128,8 @@ def best_for_target(target_list):
     best_highs = filter_signals(
         signals=target_list, 
         signal_type=Type.HIGH, 
-        min_win_rate=0.95, 
-        min_support=10, 
+        min_win_rate=0.6, 
+        min_support=30, 
         top_n=10,
         min_profit=0.01
     )
