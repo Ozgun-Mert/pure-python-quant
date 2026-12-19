@@ -68,7 +68,11 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A results README.md
+          git add -A README.md
+          # results/ does not exist until the first report is written
+          if [ -e results ] || [ -n "$(git ls-files results)" ]; then
+            git add -A results
+          fi
           if git diff --cached --quiet; then
             echo "No changes to commit."
             exit 0
