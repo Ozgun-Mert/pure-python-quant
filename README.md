@@ -20,6 +20,7 @@ There is no machine learning framework dependency — the core idea is **interpr
 - [Quick Start](#quick-start)
 - [Running Individual Modules](#running-individual-modules)
 - [Champion Caching](#champion-caching)
+- [Daily Signals Workflow](#daily-signals-workflow)
 - [Backend Integration](#backend-integration)
 - [Understanding Results](#understanding-results)
 - [Design Notes](#design-notes)
@@ -119,6 +120,9 @@ pure-python-quant/
 ├── predictor.py           # Evaluates champions against a specific date
 ├── classes.py             # Core data models (Rule, Value, Prediction)
 ├── test_creator.py        # Train/test split utility (80/20 chronological)
+├── daily_report.py        # Runs the watchlist and writes the daily Markdown report
+├── .github/workflows/     # daily-signals.yml: scheduled run of daily_report.py
+├── results/               # Daily reports, results/{YYYY}/{YYYY-MM-DD}.md (kept 1 year)
 ├── cache/                 # Champion cache files (gitignored, created at runtime)
 ├── README.md
 └── LICENSE
@@ -441,6 +445,51 @@ Rule discovery is the slowest stage (~25–30 seconds). To avoid repeating it on
 **Cache miss flow:** `get_champions()` returns `None` → `gini_engine()` → `finder()` → `_save_champions_to_cache()` → predict.
 
 **Force refresh:** Delete the ticker's cache file or wait for expiry. Champions are derived from historical data through the target date's fetch window, so stale cache mainly affects which rules were selected — not today's indicator values (those always come from the freshly built matrix).
+
+---
+
+## Daily Signals Workflow
+
+`.github/workflows/daily-signals.yml` runs `daily_report.py` Mon–Fri at 22:30 UTC, after the US close, and commits the result to `results/{YYYY}/{YYYY-MM-DD}.md`.
+
+### Watchlist
+
+<!-- WATCHLIST:START -->
+14 tickers. Generated from `WATCHLIST` in `daily_report.py`; do not edit by hand.
+
+| Group | Tickers |
+|-------|---------|
+| Big Tech | AAPL, MSFT, GOOGL, AMZN, META |
+| Semis / AI | NVDA, AMD, AVGO, TSM |
+| Index ETFs | SPY, QQQ |
+| High-volatility | TSLA, PLTR, COIN |
+<!-- WATCHLIST:END -->
+
+### Adding a stock
+
+Add its Yahoo Finance ticker to a group in `WATCHLIST` at the top of `daily_report.py` (or add a new group), then push:
+
+```python
+WATCHLIST = {
+    "Big Tech": ["AAPL", "MSFT", "GOOGL", "AMZN", "META", "NFLX"],  # NFLX added
+    ...
+}
+```
+
+Non-US tickers use Yahoo's suffix, e.g. `THYAO.IS` for Borsa Istanbul. Pushing a change to `daily_report.py` runs the workflow in docs-only mode, which regenerates the table above within a minute. The stock appears in the next daily report. Locally, `python daily_report.py --docs-only` does the same.
+
+### Settings
+
+| Setting | Value |
+|---------|-------|
+| Report | Triggered signals table, tickers with no signal, per-ticker errors |
+| Market holidays | No report is written if SPY has no price bar for the date |
+| Retention | Reports dated more than 365 days ago are deleted on each run |
+| Champion cache | `cache/` is kept between runs with the Actions cache, so discovery runs about once per 30 days per ticker |
+
+**Manual run:** Actions → Daily signals → Run workflow. Leave the date empty for today (UTC) or enter `YYYY-MM-DD`.
+
+**Locally:** `python daily_report.py [date]`
 
 ---
 
