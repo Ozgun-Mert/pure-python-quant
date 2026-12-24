@@ -487,7 +487,7 @@ Non-US tickers use Yahoo's suffix, e.g. `THYAO.IS` for Borsa Istanbul. Pushing a
 | Retention | Reports dated more than 365 days ago are deleted on each run |
 | Champion cache | `cache/` is kept between runs with the Actions cache, so discovery runs about once per 30 days per ticker |
 
-**Manual run:** Actions → Daily signals → Run workflow. Leave the date empty for today (UTC) or enter `YYYY-MM-DD`.
+**Manual run:** Actions → Daily signals → Run workflow. Leave the date empty for the latest finished US session day (the current day from 22:00 UTC, otherwise the day before) or enter `YYYY-MM-DD`.
 
 **Locally:** `python daily_report.py [date]`
 

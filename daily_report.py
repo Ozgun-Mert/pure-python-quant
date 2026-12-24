@@ -14,7 +14,8 @@ The watchlist table in README.md (between the WATCHLIST markers) is rewritten
 from WATCHLIST on every run, so adding a ticker here also documents it.
 
 Usage:
-    python daily_report.py [date]      date defaults to today (YYYY-MM-DD)
+    python daily_report.py [date]      date (YYYY-MM-DD) defaults to the latest
+                                       finished session, see default_target_date()
     python daily_report.py --docs-only only refresh the README watchlist
 """
 
@@ -38,6 +39,8 @@ WATCHLIST = {
 CALENDAR_TICKER = "SPY"
 RESULTS_DIR = Path("results")
 RETENTION_DAYS = 365
+# A session counts as finished from 22:00 UTC, after the US close all year round
+SESSION_READY_HOUR_UTC = 22
 README_PATH = Path("README.md")
 DOCS_START = "<!-- WATCHLIST:START -->"
 DOCS_END = "<!-- WATCHLIST:END -->"
@@ -112,6 +115,23 @@ def update_docs():
 
     README_PATH.write_text(updated, encoding="utf-8")
     return True
+
+
+def default_target_date(now):
+    """
+    Pick the date to report on when none is given.
+
+    GitHub often starts scheduled runs hours late, so a run planned for 22:30
+    UTC can start after midnight. Until SESSION_READY_HOUR_UTC the previous
+    day is used, so a late run still reports on the session it was meant for.
+
+    Parameters:
+        now: Current time as a datetime in UTC.
+
+    Returns:
+        str: ISO date string (YYYY-MM-DD).
+    """
+    return (now - timedelta(hours=SESSION_READY_HOUR_UTC)).date().isoformat()
 
 
 def is_trading_day(target_date):
@@ -279,15 +299,15 @@ if __name__ == "__main__":
     docs_only = "--docs-only" in args
     args = [arg for arg in args if arg != "--docs-only"]
 
-    today = datetime.now(timezone.utc).date()
-    target_date = args[0] if args else today.isoformat()
+    now = datetime.now(timezone.utc)
+    target_date = args[0] if args else default_target_date(now)
 
     if update_docs():
         print(f"Updated watchlist in {README_PATH}.")
     if docs_only:
         sys.exit(0)
 
-    for path in delete_old_reports(today):
+    for path in delete_old_reports(now.date()):
         print(f"Deleted old report {path}")
 
     if not is_trading_day(target_date):

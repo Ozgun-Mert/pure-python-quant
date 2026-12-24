@@ -2,7 +2,8 @@ name: Daily signals
 
 on:
   schedule:
-    # Mon–Fri 22:30 UTC, after the US close (21:00 UTC in winter, 20:00 UTC in summer)
+    # Mon–Fri 22:30 UTC, after the US close (21:00 UTC in winter, 20:00 UTC in summer).
+    # GitHub may start this hours late; daily_report.py picks the right date anyway.
     - cron: "30 22 * * 1-5"
   # Editing WATCHLIST only refreshes the README watchlist; no report is generated.
   push:
@@ -11,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       date:
-        description: "Date to run for (YYYY-MM-DD). Empty = today (UTC)."
+        description: "Date to run for (YYYY-MM-DD). Empty = latest finished US session day."
         required: false
         default: ""
 
@@ -57,15 +58,7 @@ jobs:
         run: python daily_report.py $REPORT_DATE
 
       - name: Commit results
-        env:
-          REPORT_DATE: ${{ inputs.date }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            MESSAGE="Update watchlist in README"
-          else
-            MESSAGE="Daily signals: ${REPORT_DATE:-$(date -u +%Y-%m-%d)}"
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A README.md
@@ -76,6 +69,13 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit."
             exit 0
+          fi
+          # Name the commit after the report that was written, if any
+          REPORT="$(git diff --cached --name-only --diff-filter=AM -- results)"
+          if [ -n "$REPORT" ]; then
+            MESSAGE="Daily signals: $(basename "$REPORT" .md)"
+          else
+            MESSAGE="Update watchlist and report files"
           fi
           git commit -m "$MESSAGE"
           git pull --rebase
